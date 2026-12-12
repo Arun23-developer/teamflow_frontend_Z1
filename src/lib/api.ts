@@ -1,202 +1,272 @@
-import { getValidToken } from "@/lib/auth";
-import type {
-  AuthResponse,
-  ErrorResponse,
-  LoginRequest,
-  RegisterRequest,
-  TaskPatchRequest,
-  TaskRequest,
-  TaskResponse,
-  TaskStatus,
-} from "@/types/api";
+export type UserRole = 'USER' | 'ADMIN';
+export type TaskStatus = 'TODO' | 'IN_PROGRESS' | 'COMPLETED';
 
-const DEFAULT_API_URL = "http://localhost:8080";
+export const TASK_STATUS_OPTIONS: TaskStatus[] = ['TODO', 'IN_PROGRESS', 'COMPLETED'];
+
+export const TASK_STATUS_LABEL: Record<TaskStatus, string> = {
+  TODO: 'To Do',
+  IN_PROGRESS: 'In Progress',
+  COMPLETED: 'Completed',
+};
+
+export interface PublicUser {
+  id: number;
+  name: string;
+  email: string;
+  role: UserRole;
+}
+
+export interface AuthResponse {
+  token: string;
+  tokenType: string;
+  user: PublicUser;
+}
+
+export interface TaskItem {
+  id: number;
+  title: string;
+  description: string | null;
+  status: TaskStatus;
+  dueDate: string | null;
+  ownerId: number | null;
+  ownerName: string | null;
+  ownerEmail: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskPayload {
+  title: string;
+  description?: string | null;
+  status?: TaskStatus;
+  dueDate?: string | null;
+}
+
+export interface TaskPatchPayload {
+  title?: string;
+  description?: string | null;
+  status?: TaskStatus;
+  dueDate?: string | null;
+}
+
+export interface StoredSession {
+  token: string;
+  user: PublicUser;
+}
+
+const TOKEN_STORAGE_KEY = 'teamflow_jwt_token';
+const USER_STORAGE_KEY = 'teamflow_auth_user';
 
 export function getApiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_URL?.trim();
-  const base = configured && configured.length > 0 ? configured : DEFAULT_API_URL;
-  return base.replace(/\/+$/, "");
+  return configured ? configured.replace(/\/+$/, '') : '/api';
+}
+
+export function getStoredSession(): StoredSession | null {
+  if (typeof window === 'undefined') return null;
+  const token = window.localStorage.getItem(TOKEN_STORAGE_KEY);
+  const rawUser = window.localStorage.getItem(USER_STORAGE_KEY);
+  if (!token || !rawUser) return null;
+
+  try {
+    const user = JSON.parse(rawUser) as PublicUser;
+    if (!user || typeof user.email !== 'string') return null;
+    return { token, user };
+  } catch {
+    clearStoredSession();
+    return null;
+  }
+}
+
+export function saveStoredSession(auth: AuthResponse): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.setItem(TOKEN_STORAGE_KEY, auth.token);
+  window.localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(auth.user));
+}
+
+export function clearStoredSession(): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+  window.localStorage.removeItem(USER_STORAGE_KEY);
+}
+
+export function getTodayLocalIsoDate(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function isTaskOverdue(dueDate: string | null, status: TaskStatus): boolean {
+  if (!dueDate || status === 'COMPLETED') return false;
+  return dueDate < getTodayLocalIsoDate();
+}
+
+export function isTaskDueToday(dueDate: string | null, status: TaskStatus): boolean {
+  if (!dueDate || status === 'COMPLETED') return false;
+  return dueDate === getTodayLocalIsoDate();
+}
+
+export function formatDueDate(dueDate: string | null): string {
+  if (!dueDate) return 'No due date';
+  const [year, month, day] = dueDate.split('-').map(Number);
+  if (!year || !month || !day) return dueDate;
+  return new Date(year, month - 1, day).toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
 }
 
 export class ApiError extends Error {
   readonly status: number;
   readonly fieldErrors?: Record<string, string>;
-  readonly path?: string;
 
-  constructor(
-    status: number,
-    message: string,
-    fieldErrors?: Record<string, string>,
-    path?: string
-  ) {
+  constructor(status: number, message: string, fieldErrors?: Record<string, string>) {
     super(message);
-    this.name = "ApiError";
+    this.name = 'ApiError';
     this.status = status;
     this.fieldErrors = fieldErrors;
-    this.path = path;
   }
 }
 
-type UnauthorizedListener = () => void;
-
-let unauthorizedListener: UnauthorizedListener | null = null;
-
-export function registerUnauthorizedHandler(listener: UnauthorizedListener | null): void {
-  unauthorizedListener = listener;
+export function isUnauthorizedError(err: unknown): err is ApiError {
+  return err instanceof ApiError && err.status === 401;
 }
 
-interface RequestOptions {
-  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-  body?: unknown;
-  authenticated?: boolean;
+export function isForbiddenError(err: unknown): err is ApiError {
+  return err instanceof ApiError && err.status === 403;
 }
 
-async function requestJson<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
-  const { method = "GET", body, authenticated = true } = options;
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-  };
+export function formatErrorMessage(err: unknown, fallback: string): string {
+  if (isForbiddenError(err)) {
+    return err instanceof ApiError && !/^access denied/i.test(err.message)
+      ? `Access denied: ${err.message}`
+      : (err as Error).message;
+  }
+  return err instanceof Error ? err.message : fallback;
+}
 
-  if (body !== undefined) {
-    headers["Content-Type"] = "application/json";
+export function logoutUser(): void {
+  clearStoredSession();
+}
+
+export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
   }
 
-  if (authenticated) {
-    const token = getValidToken();
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
+  const session = getStoredSession();
+  if (session?.token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${session.token}`);
   }
+
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const url = `${getApiBaseUrl()}${normalizedPath}`;
 
   let response: Response;
   try {
-    response = await fetch(`${getApiBaseUrl()}${endpoint}`, {
-      method,
+    response = await fetch(url, {
+      cache: 'no-store',
+      ...init,
       headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      cache: "no-store",
     });
   } catch {
-    throw new ApiError(
-      0,
-      `Unable to reach the TeamFlow API server at ${getApiBaseUrl()}. Make sure the backend is running.`
-    );
-  }
-
-  if (!response.ok) {
-    let errorPayload: Partial<ErrorResponse> | null = null;
-    try {
-      const contentType = response.headers.get("content-type") ?? "";
-      if (contentType.includes("application/json")) {
-        errorPayload = (await response.json()) as Partial<ErrorResponse>;
-      }
-    } catch {
-      errorPayload = null;
-    }
-
-    if (response.status === 401 && authenticated) {
-      unauthorizedListener?.();
-    }
-
-    const message =
-      errorPayload?.message && errorPayload.message.trim().length > 0
-        ? errorPayload.message
-        : response.statusText || `Request failed with status ${response.status}`;
-
-    throw new ApiError(
-      response.status,
-      message,
-      errorPayload?.fieldErrors,
-      errorPayload?.path
-    );
+    throw new Error('Network error: Unable to reach the server. Please check your connection and try again.');
   }
 
   if (response.status === 204) {
     return undefined as T;
   }
 
-  const text = await response.text();
-  if (!text) {
-    return undefined as T;
+  const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    if (response.status === 401 && !normalizedPath.startsWith('/auth/')) {
+      clearStoredSession();
+    }
+
+    const fieldErrors =
+      typeof payload.fieldErrors === 'object' && payload.fieldErrors !== null
+        ? (payload.fieldErrors as Record<string, string>)
+        : undefined;
+
+    const serverMessage =
+      typeof payload.message === 'string' && payload.message.trim()
+        ? payload.message
+        : typeof payload.error === 'string' && payload.error.trim()
+          ? payload.error
+          : null;
+
+    const message =
+      serverMessage ??
+      (response.status === 401
+        ? 'Your session has expired. Please sign in again.'
+        : `Request failed with status ${response.status}`);
+
+    throw new ApiError(response.status, message, fieldErrors);
   }
 
-  return JSON.parse(text) as T;
+  return payload as T;
 }
 
-export async function loginApi(payload: LoginRequest): Promise<AuthResponse> {
-  return requestJson<AuthResponse>("/auth/login", {
-    method: "POST",
-    body: payload,
-    authenticated: false,
+export async function loginAccount(email: string, password: string): Promise<AuthResponse> {
+  const auth = await apiRequest<AuthResponse>('/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
   });
+  saveStoredSession(auth);
+  return auth;
 }
 
-export async function registerApi(payload: RegisterRequest): Promise<AuthResponse> {
-  return requestJson<AuthResponse>("/auth/register", {
-    method: "POST",
-    body: payload,
-    authenticated: false,
+export async function registerAccount(
+  name: string,
+  email: string,
+  password: string
+): Promise<AuthResponse> {
+  const auth = await apiRequest<AuthResponse>('/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ name, email, password }),
   });
+  saveStoredSession(auth);
+  return auth;
 }
 
-export interface TaskFilterParams {
-  status?: TaskStatus | "";
+export async function fetchTasks(params?: {
+  status?: TaskStatus | '';
   search?: string;
-}
-
-export async function fetchTasksApi(params?: TaskFilterParams): Promise<TaskResponse[]> {
+}): Promise<TaskItem[]> {
   const query = new URLSearchParams();
-  if (params?.status) {
-    query.set("status", params.status);
-  }
-  if (params?.search && params.search.trim().length > 0) {
-    query.set("search", params.search.trim());
-  }
-
+  if (params?.status) query.set('status', params.status);
+  if (params?.search?.trim()) query.set('search', params.search.trim());
   const qs = query.toString();
-  return requestJson<TaskResponse[]>(qs ? `/tasks?${qs}` : "/tasks");
+  return apiRequest<TaskItem[]>(qs ? `/tasks?${qs}` : '/tasks');
 }
 
-export async function fetchTaskByIdApi(id: number): Promise<TaskResponse> {
-  return requestJson<TaskResponse>(`/tasks/${id}`);
-}
-
-export async function createTaskApi(payload: TaskRequest): Promise<TaskResponse> {
-  return requestJson<TaskResponse>("/tasks", {
-    method: "POST",
-    body: payload,
+export async function createTask(payload: TaskPayload): Promise<TaskItem> {
+  return apiRequest<TaskItem>('/tasks', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 
-export async function updateTaskApi(id: number, payload: TaskRequest): Promise<TaskResponse> {
-  return requestJson<TaskResponse>(`/tasks/${id}`, {
-    method: "PUT",
-    body: payload,
+export async function updateTask(id: number, payload: TaskPayload): Promise<TaskItem> {
+  return apiRequest<TaskItem>(`/tasks/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
   });
 }
 
-export async function patchTaskApi(
-  id: number,
-  payload: TaskPatchRequest
-): Promise<TaskResponse> {
-  return requestJson<TaskResponse>(`/tasks/${id}`, {
-    method: "PATCH",
-    body: payload,
+export async function patchTask(id: number, payload: TaskPatchPayload): Promise<TaskItem> {
+  return apiRequest<TaskItem>(`/tasks/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
   });
 }
 
-export async function updateTaskStatusApi(
-  id: number,
-  status: TaskStatus
-): Promise<TaskResponse> {
-  return requestJson<TaskResponse>(`/tasks/${id}/status`, {
-    method: "PATCH",
-    body: { status },
-  });
-}
-
-export async function deleteTaskApi(id: number): Promise<void> {
-  return requestJson<void>(`/tasks/${id}`, {
-    method: "DELETE",
+export async function deleteTask(id: number): Promise<void> {
+  return apiRequest<void>(`/tasks/${id}`, {
+    method: 'DELETE',
   });
 }
